@@ -1,0 +1,154 @@
+name: Windows CI / SonarQube / IIS Deploy
+
+on:
+#  push:
+#   branches: [main]
+#  pull_request:
+#    branches: [main]
+  workflow_dispatch:
+
+env:
+  PROJECT_DIR: src
+  ARTIFACT_NAME: allocate7.zip
+
+jobs:
+  build-and-deploy:
+    name: Build, scan and deploy
+    runs-on: windows-latest
+
+    steps:
+      - name: Prepare repository
+        shell: pwsh
+        run: |
+          if (Test-Path .git) {
+            Write-Host 'Repository already present.'
+            return
+          }
+          Write-Host 'Downloading repository archive via DEV_TOKEN.'
+          $token = $env:DEV_TOKEN
+          if (-not $token) {
+            throw 'DEV_TOKEN is not set.'
+          }
+
+          $ownerRepo = '${{ github.repository }}'
+          $commit = $env:GITHUB_SHA
+          $archiveUrl = "https://api.github.com/repos/$ownerRepo/zipball/$commit"
+          $headers = @{ Authorization = "Bearer $token"; 'User-Agent' = 'GitHubActions' }
+
+          $zipPath = Join-Path $PWD 'repo.zip'
+          $extractPath = Join-Path $PWD 'repo-temp'
+
+          Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path $extractPath -Recurse -Force -ErrorAction SilentlyContinue
+
+          Invoke-WebRequest -Uri $archiveUrl -Headers $headers -OutFile $zipPath
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $extractPath -Force
+
+          $root = Get-ChildItem -Path $extractPath | Where-Object { $_.PSIsContainer } | Select-Object -First 1
+          if (-not $root) {
+            throw 'Failed to extract repository archive.'
+          }
+
+          Get-ChildItem -Path $root.FullName -Force | ForEach-Object {
+            Move-Item -Path $_.FullName -Destination $PWD -Force
+          }
+
+          Remove-Item -Path $extractPath -Recurse -Force
+          Remove-Item -Path $zipPath -Force
+
+      - name: Install PHP
+        shell: pwsh
+        run: |
+          choco install php --version=8.2.0 -y
+          RefreshEnv
+          php --version
+
+      - name: Install Composer
+        shell: pwsh
+        run: |
+          choco install composer -y
+          RefreshEnv
+          composer --version
+
+      - name: Install Java
+        shell: pwsh
+        run: |
+          choco install temurin17 -y
+          RefreshEnv
+          java -version
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_DIR
+          composer install --no-progress --prefer-dist
+
+      - name: Run PHPUnit if configured
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_DIR
+          if (Test-Path phpunit.xml -or Test-Path phpunit.xml.dist) {
+            php vendor\bin\phpunit --configuration phpunit.xml
+          } elseif (Test-Path tests -or Test-Path Test) {
+            php vendor\bin\phpunit
+          } else {
+            Write-Host 'No PHPUnit configuration or test folder found; skipping unit tests.'
+          }
+
+      - name: Skip Sonar if secrets are missing
+        shell: pwsh
+        run: |
+          if (-not $env:SONAR_HOST_URL -or -not $env:SONAR_TOKEN -or -not $env:SONAR_PROJECT_KEY) {
+            Write-Host 'SONAR_HOST_URL, SONAR_TOKEN, or SONAR_PROJECT_KEY is not set; skipping SonarQube analysis.'
+            exit 0
+          }
+
+      - name: Download SonarScanner CLI
+        shell: pwsh
+        run: |
+          $version = '4.8.0.2856'
+          $zip = "sonar-scanner-cli-$version-windows.zip"
+          Invoke-WebRequest -Uri "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-$version-windows.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath . -Force
+          $scannerDir = Get-ChildItem -Directory | Where-Object { $_.Name -like 'sonar-scanner-*' } | Select-Object -First 1
+          echo "SONAR_SCANNER_HOME=$($scannerDir.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8
+
+      - name: Run SonarQube analysis
+        shell: pwsh
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ secrets.SONAR_PROJECT_KEY }}
+        run: |
+          Set-Location $env:PROJECT_DIR
+          & "$env:SONAR_SCANNER_HOME\bin\sonar-scanner.bat" \
+            "-Dsonar.projectKey=$env:SONAR_PROJECT_KEY" \
+            "-Dsonar.host.url=$env:SONAR_HOST_URL" \
+            "-Dsonar.login=$env:SONAR_TOKEN" \
+            "-Dsonar.sources=$env:PROJECT_DIR"
+
+      - name: Create deployment package
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_DIR
+          Remove-Item -Path "..\${env:ARTIFACT_NAME}" -Force -ErrorAction Ignore
+          Compress-Archive -Path * -DestinationPath "..\${env:ARTIFACT_NAME}"
+
+      - name: Deploy package to IIS folder
+        shell: pwsh
+        env:
+          IIS_DEPLOY_PATH: ${{ secrets.IIS_DEPLOY_PATH }}
+          IIS_APP_POOL: ${{ secrets.IIS_APP_POOL }}
+        run: |
+          $package = "${env:ARTIFACT_NAME}"
+          $destination = "$env:IIS_DEPLOY_PATH"
+          if (-not (Test-Path $destination)) {
+            New-Item -ItemType Directory -Path $destination | Out-Null
+          }
+          Expand-Archive -Path $package -DestinationPath $destination -Force
+          Write-Host "Deployed artifact to $destination"
+          if ($env:IIS_APP_POOL) {
+            Import-Module WebAdministration
+            Restart-WebAppPool -Name $env:IIS_APP_POOL
+            Write-Host "Restarted IIS app pool: $env:IIS_APP_POOL"
+          }

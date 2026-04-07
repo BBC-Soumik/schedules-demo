@@ -1,0 +1,7 @@
+#gitignore
+*.idea/
+src/.env
+src/.web.config
+*.vscode/
+logs/
+src/.vs
