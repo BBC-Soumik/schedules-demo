@@ -1,0 +1,78 @@
+name: CD Pipeline
+
+on:
+  push:
+    branches:
+      - main         
+
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Select environment to deploy"
+        required: true
+        type: choice
+        options:
+          - ST
+          - UAT
+          - PROD
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-dev:
+    name: Deploy to DEV
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: DEV
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: build-artifact
+          path: ./artifact
+
+      - name: Deploy to DEV
+        run: |
+          echo "Deploying to DEV environment"
+          echo "Artifact contents:"
+          ls -R ./artifact
+          # Add your DEV deployment command here
+          # e.g. kubectl apply, terraform apply, aws cli, etc.
+
+  deploy-manual:
+    name: Deploy to ${{ inputs.environment }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: build-artifact
+          path: ./artifact
+
+      - name: Deploy to Selected Environment
+        run: |
+          echo "Deploying to ${{ inputs.environment }} environment"
+          echo "Artifact contents:"
+          ls -R ./artifact
+
+          if [ "${{ inputs.environment }}" = "ST" ]; then
+            echo "Running ST deployment"
+            # ST deployment commands
+          elif [ "${{ inputs.environment }}" = "UAT" ]; then
+            echo "Running UAT deployment"
+            # UAT deployment commands
+          elif [ "${{ inputs.environment }}" = "PROD" ]; then
+            echo "Running PROD deployment"
+            # PROD deployment commands
+          fi
